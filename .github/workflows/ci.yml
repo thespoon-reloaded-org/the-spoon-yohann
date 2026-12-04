@@ -1,0 +1,158 @@
+name: CI
+
+# À chaque PR : les vérifications (typecheck, lint, build, tests) et une
+# préview de la PR sur Cloud Run, sans trafic de production.
+#
+# Un seul job : le build Next.js fait ici sert aussi à l'image de préview
+# (Dockerfile.prebuilt, rien n'est reconstruit dans Docker). L'image est
+# construite et poussée en arrière-plan pendant les tests ; la préview n'est
+# déployée que si les tests passent.
+#
+# La préview partage la base de production : elle ne lance JAMAIS de
+# migration. Les migrations de la CI ne visent que le Postgres du job.
+on:
+  pull_request:
+
+# Un nouveau push sur la PR annule la vérification en cours.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write # identité GitHub → GCP (fédération), aucune clé stockée
+  pull-requests: write # commentaire avec l'adresse de la préview
+
+jobs:
+  verifications-et-preview:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: thespoon_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Base jetable du job, pas celle de production.
+      DATABASE_URL: "postgresql://ci:ci@localhost:5432/thespoon_ci"
+      BETTER_AUTH_SECRET: "ci-placeholder-secret-not-used-for-anything-real"
+      BETTER_AUTH_URL: "http://localhost:3100"
+      # Préview seulement pour une PR du dépôt lui-même (une PR venue d'un
+      # fork n'a pas l'identité GCP) et un dépôt relié à un environnement.
+      PREVIEW: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.GCP_PROJET != '' }}
+      REGISTRE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJET }}/spoon
+      SERVICE: spoon-${{ vars.ENVIRONNEMENT }}
+      TAG: pr-${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Empreintes du contenu testé : l'arbre git (sur une PR, GitHub teste la
+      # PR fusionnée dans main) et le dossier prisma/ (version du schéma).
+      - id: empreintes
+        run: |
+          echo "arbre=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "prisma=$(git rev-parse HEAD:prisma)" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm run build
+
+      - if: env.PREVIEW == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_FOURNISSEUR }}
+          service_account: ${{ vars.GCP_SA_DEPLOIEMENT }}
+
+      # Image de préview à partir du build ci-dessus, en arrière-plan : elle
+      # se construit et se pousse pendant que les tests tournent.
+      - name: Image de préview (en arrière-plan)
+        if: env.PREVIEW == 'true'
+        env:
+          IMAGE: ${{ env.REGISTRE }}/${{ env.SERVICE }}:arbre-${{ steps.empreintes.outputs.arbre }}
+        run: |
+          gcloud auth configure-docker ${{ vars.GCP_REGION }}-docker.pkg.dev --quiet
+          dossier="$RUNNER_TEMP/image"
+          mkdir -p "$dossier/.next"
+          cp -a .next/standalone/. "$dossier/"
+          cp -a .next/static "$dossier/.next/static"
+          cp -a public "$dossier/public"
+          echo "$IMAGE" > "$RUNNER_TEMP/image.nom"
+          nohup bash -c '
+            docker build -f Dockerfile.prebuilt -t "$IMAGE" "$0" && docker push "$IMAGE"
+            echo $? > "$RUNNER_TEMP/image.statut"
+          ' "$dossier" > "$RUNNER_TEMP/image.log" 2>&1 &
+
+      - run: pnpm run typecheck
+      - run: pnpm run lint
+      # Schéma de la base jetable du job (Postgres ci-dessus), pour les tests.
+      - name: Schéma de la base de test
+        run: pnpm exec prisma migrate deploy
+      - run: pnpm test
+
+      - name: Attendre l'image de préview
+        if: env.PREVIEW == 'true'
+        timeout-minutes: 10
+        run: |
+          until [ -f "$RUNNER_TEMP/image.statut" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/image.log"
+          exit "$(cat "$RUNNER_TEMP/image.statut")"
+
+      # Nouvelle révision sans trafic, joignable seulement par son tag pr-<N>.
+      # La production continue de servir sa révision.
+      - name: Déployer la préview
+        if: env.PREVIEW == 'true'
+        id: preview
+        run: |
+          url_preview="https://${TAG}---${URL_PROD#https://}"
+          gcloud run deploy "$SERVICE" \
+            --region=${{ vars.GCP_REGION }} \
+            --image="$(cat "$RUNNER_TEMP/image.nom")" \
+            --no-traffic --tag="$TAG" \
+            --service-account=${{ vars.GCP_SA_SERVICE }} \
+            --network=spoon-vpc --subnet=spoon-run --vpc-egress=private-ranges-only \
+            --set-secrets="DATABASE_URL=${{ vars.ENVIRONNEMENT }}-database-url:latest,BETTER_AUTH_SECRET=${{ vars.ENVIRONNEMENT }}-auth-secret:latest" \
+            --set-env-vars="BETTER_AUTH_URL=${url_preview},PHOTOS_BUCKET=${{ vars.GCP_PROJET }}-photos-${{ vars.ENVIRONNEMENT }}" \
+            --min-instances=0 --max-instances=2 \
+            --cpu=1 --memory=512Mi --concurrency=40 \
+            --update-labels="environnement=${{ vars.ENVIRONNEMENT }},arbre=${{ steps.empreintes.outputs.arbre }},prisma=${{ steps.empreintes.outputs.prisma }}"
+          url=$(gcloud run services describe "$SERVICE" --region=${{ vars.GCP_REGION }} --format=json \
+            | jq -r --arg tag "$TAG" '.status.traffic[] | select(.tag == $tag) | .url')
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+        env:
+          URL_PROD: ${{ vars.URL_PROD }}
+
+      # Une page qui répond 200 ne suffit pas (la page d'attente de Cloud Run
+      # aussi) : on cherche le titre de TheSpoon. La base est arrêtée la nuit
+      # (00:00–07:00, Paris) : la page d'accueil échoue alors, ce n'est pas un bug.
+      - name: Vérifier la préview
+        if: env.PREVIEW == 'true'
+        env:
+          URL: ${{ steps.preview.outputs.url }}
+        run: |
+          curl -sS --max-time 20 --retry 3 --retry-all-errors "$URL/" -o accueil.html
+          grep -q '<title>TheSpoon' accueil.html
+          echo "Préview : $URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lien de la préview sur la PR
+        if: env.PREVIEW == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.preview.outputs.url }}
+        run: |
+          corps="Préview de la PR : $URL (révision sans trafic, la production n'a pas bougé)."
+          gh pr comment ${{ github.event.pull_request.number }} --repo "$GITHUB_REPOSITORY" \
+            --body "$corps" --edit-last --create-if-none \
+            || gh pr comment ${{ github.event.pull_request.number }} --repo "$GITHUB_REPOSITORY" --body "$corps"
