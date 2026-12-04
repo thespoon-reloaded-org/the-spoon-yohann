@@ -58,7 +58,7 @@ const MOTS_BANDEAU = [
   "LIBANAIS",
   "MIJOTÉS",
   "JAPONAIS",
-  "RISOTTOS",
+  "SOUPES MISO",
   "BISTROT",
   "MINESTRONE",
   "TRATTORIA",
@@ -74,15 +74,15 @@ const MOTS_BANDEAU = [
   "VÉGÉ",
   "BOUILLONS PHO",
   "VIETNAMIEN",
-  "BLANQUETTES",
+  "BOUILLABAISSES",
   "INDIEN",
   "RIBOLLITA",
   "TOSCAN",
   "GASPACHOS",
   "PORTUGAIS",
-  "TAJINES",
+  "HARIRAS",
   "GREC",
-  "POLENTAS",
+  "CRÈMES BRÛLÉES",
   "PÉRUVIEN",
 ] as const;
 
@@ -201,7 +201,7 @@ export default async function RecherchePage({
             </h1>
             <p className="mb-8 max-w-lg text-lg leading-relaxed text-[#ffe3e9]">
               TheSpoon ne référence que les restaurants dont le meilleur plat se mange à la cuillère
-              — veloutés, mijotés, risottos, ramens. Tu réserves en deux tapes, tu notes en
+              — veloutés, mijotés, minestrones, ramens. Tu réserves en deux tapes, tu notes en
               cuillères.
             </p>
 
