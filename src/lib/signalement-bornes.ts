@@ -23,12 +23,14 @@ export type ReservationSignalee = {
 /**
  * Le plus grand nombre de couverts servis accepté pour cette réservation.
  *
- * TODO (affaire 02) : aujourd'hui, aucune borne. C'est le bug de la facture
- * d'octobre.
+ * Règle : les couverts réservés + 2. Elle tolère un ou deux convives ajoutés
+ * sur place, mais bloque une faute de frappe comme 38 pour une table de 3,
+ * que la capacité de la salle laisserait passer.
  */
-// eslint-disable-next-line @typescript-eslint/no-unused-vars -- le correctif s'en servira
+export const COUVERTS_SUPPLEMENTAIRES_TOLERES = 2;
+
 export function couvertsServisMaximum(reservation: ReservationSignalee): number {
-  return Number.POSITIVE_INFINITY;
+  return reservation.couvertsReserves + COUVERTS_SUPPLEMENTAIRES_TOLERES;
 }
 
 /** Vrai si le nombre saisi par le restaurant est accepté. */
