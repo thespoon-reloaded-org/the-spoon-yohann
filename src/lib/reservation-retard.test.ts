@@ -42,3 +42,15 @@ test("confirme une réservation pour un créneau ouvert", async () => {
   expect(await creerReservation("restaurant", {}, formulaireReservation())).toEqual({ ok: true });
   expect(reserverCreneau).toHaveBeenCalledOnce();
 });
+
+test("garde l'heure de Paris du créneau choisi", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-22T12:00:00Z"));
+
+  await creerReservation("restaurant", {}, formulaireReservation());
+
+  // 19:00 à Paris le 22 septembre (heure d'été, UTC+2) = 17:00 UTC.
+  expect(reserverCreneau).toHaveBeenCalledWith(
+    expect.objectContaining({ date: new Date("2026-09-22T17:00:00Z") }),
+  );
+});
